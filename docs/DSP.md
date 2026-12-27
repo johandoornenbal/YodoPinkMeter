@@ -44,6 +44,17 @@ Validation: on the deterministic synthetic signals in the test suite, ideal pink
 
 As a separate offline check using the uploaded recording, a +12 dB peak at 2.5 kHz (Q=1), a +15 dB bass shelf at 250 Hz, and a -18 dB treble shelf at 1.5 kHz gave scores of 65.44, 71.66 and 25.29 respectively. The original recording scored 90.54. These are aggregate measurements only.
 
-This is calibrated to one real acoustic reference plus synthetic stress tests. It has not yet been validated against a broad collection of genres, listening levels or preferences. A low score is a prompt to investigate, not an instruction to EQ a mix until it reaches 100.
+### Independent full-track check
+
+At 44.1 kHz, the v0.3.1 analyser measured these playback-average scores using the same fixed-hop FFT windows as the plugin. Each input was decoded to interleaved stereo float32 at its original sample rate.
+
+| Recording | Role | AVG /100 |
+| --- | --- | ---: |
+| Norah Jones — Don't Know Why | Calibration | 90.54 |
+| Paul Simon — 50 Ways to Leave Your Lover | Independent check | 93.88 |
+
+The Paul Simon recording scored highly with the existing curve, so no additional fitting was needed. These readings apply to the specific masters tested. Other releases or shorter playback selections may give different scores. Neither recording is distributed with the project.
+
+The metric was calibrated to one acoustic reference and checked against a second recording and synthetic stress tests. It has not yet been validated against a broad collection of genres, listening levels or preferences. A low score is a prompt to investigate, not an instruction to EQ a mix until it reaches 100.
 
 Audition selects the octave containing the clicked frequency relative to the selected tonic and A4=440 Hz. Two cascaded biquads per edge form fourth-order Butterworth high-pass and low-pass filters. A linear 15 ms fade between dry and filtered output avoids abrupt changes. Switching bands fades through dry and resets the new filters. Both latchable headphone solo and hold audition select a single band and use the same DSP. Hold audition temporarily overrides a latch, then restores it. Neither affects metering or is persisted. The latch clears when the editor closes, song key changes or processor state is reset. No limiter, gain change, latency or noise injection is present during normal listening.
