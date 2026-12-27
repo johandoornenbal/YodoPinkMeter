@@ -72,7 +72,8 @@ class Loudness {
     std::array<double,4> history{};
     std::array<double,bins> sums{};
     std::array<std::uint64_t,bins> counts{};
-    int hop=4800,pos=0,hops=0,seen=0;
+    int hop=4800,pos=0,seen=0;
+    std::size_t historyNext=0;
     double sum=0.,absoluteSum=0.;
     std::uint64_t absoluteCount=0;
     float integratedValue=floorDb,momentaryValue=floorDb;
@@ -85,7 +86,7 @@ public:
     void reset() {
         for(auto& c:filters)for(auto& b:c)b.set(b.c);
         history.fill(0.);sums.fill(0.);counts.fill(0);
-        pos=hops=seen=0;sum=absoluteSum=0.;absoluteCount=0;
+        pos=seen=0;historyNext=0;sum=absoluteSum=0.;absoluteCount=0;
         integratedValue=momentaryValue=floorDb;
     }
     void push(float l,float r,bool stereo) {
@@ -93,20 +94,21 @@ public:
         double b=stereo?filters[1][1].tick(filters[1][0].tick(r)):0.;
         sum+=a*a+b*b;
         if(++pos<hop)return;
-        history[hops%4]=sum/hop;++hops;seen=std::min(4,seen+1);pos=0;sum=0.;
+        history[historyNext]=sum/hop;historyNext=(historyNext+1)%history.size();
+        seen=std::min(4,seen+1);pos=0;sum=0.;
         if(seen<4)return;
         const double mean=(history[0]+history[1]+history[2]+history[3])*.25;
         const double lu=-.691+10.*std::log10(std::max(mean,1.e-20));
         momentaryValue=static_cast<float>(std::max<double>(floorDb,lu));
         if(lu>=-70.) {
-            const int bin=std::clamp(static_cast<int>(std::floor((lu+70.)*10.)),0,bins-1);
+            const auto bin=static_cast<std::size_t>(std::clamp(static_cast<int>(std::floor((lu+70.)*10.)),0,bins-1));
             sums[bin]+=mean;++counts[bin];absoluteSum+=mean;++absoluteCount;
         }
         if(!absoluteCount)return;
         const double relative=-.691+10.*std::log10(absoluteSum/absoluteCount)-10.;
         const int from=std::clamp(static_cast<int>(std::ceil((std::max(-70.,relative)+70.)*10.-.5)),0,bins-1);
         double total=0.;std::uint64_t count=0;
-        for(int i=from;i<bins;++i){total+=sums[i];count+=counts[i];}
+        for(std::size_t i=static_cast<std::size_t>(from);i<sums.size();++i){total+=sums[i];count+=counts[i];}
         integratedValue=count?static_cast<float>(-.691+10.*std::log10(total/count)):floorDb;
     }
     float integrated()const{return integratedValue;}
@@ -154,7 +156,7 @@ public:
             if(mode<0)continue;
             const float m=mode==target?1.f:0.f;
             mix=mix<m?std::min(m,mix+step):std::max(m,mix-step);
-            for(int ch=0;ch<(r?2:1);++ch) {
+            for(std::size_t ch=0;ch<(r?2u:1u);++ch) {
                 auto* data=ch?r:l;const double dry=data[i];double wet=dry;
                 wet=filters[ch][1].tick(filters[ch][0].tick(wet));
                 wet=filters[ch][3].tick(filters[ch][2].tick(wet));
@@ -181,9 +183,11 @@ public:
     }
     std::uint64_t count()const{return end.load(std::memory_order_acquire);}
     bool snapshot(std::vector<std::complex<double>>& out,std::uint64_t& cursor) const {
-        const auto last=count(),n=out.size();
+        // On Apple Clang, uint64_t and size_t are distinct unsigned types.
+        const std::uint64_t last=count();
+        const std::size_t n=out.size();
         if(last<n || last==cursor)return false;
-        const auto first=last-n;
+        const auto first=last-static_cast<std::uint64_t>(n);
         for(std::size_t i=0;i<n;++i){auto& f=ring[(first+i)&mask];out[i]={f.l.load(std::memory_order_relaxed),f.r.load(std::memory_order_relaxed)};}
         if(count()-first>capacity/2)return false;
         cursor=last;return true;
@@ -230,8 +234,8 @@ public:
             prefix[k]=prefix[k-1]+(std::norm(buffer[k])+std::norm(buffer[n-k]))/(n*windowPower);
         prefix[n/2]=prefix[n/2-1];
         const double binHz=rate/n;
-        for(int i=0;i<spectrumPoints;++i) {
-            const double hz=freqAt(double(i)/(spectrumPoints-1));
+        for(std::size_t i=0;i<display.size();++i) {
+            const double hz=freqAt(static_cast<double>(i)/(spectrumPoints-1));
             if(hz>=rate*.49){display[i]=floorDb;continue;}
             // 1/6-octave fractional integration, at least two FFT bins.
             const double lo=std::max(binHz*.5,std::min(hz/std::exp2(1./12),hz-binHz));

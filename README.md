@@ -6,7 +6,7 @@ A transparent stereo/mono VST3 and macOS AU mix analyser with a **flat pink-nois
 
 *Rendered interface preview using measured synthetic test data; the gold headphone marks the soloed octave.*
 
-## First version (0.1.0)
+## First version (0.1.1)
 
 - Put YodoPinkMeter on the master bus (normally after the mix processing) or on a track.
 - **Auto Match** uses BS.1770 K-weighted, gated integrated loudness to position an ideal pink spectrum at the measured loudness. Press **Reset LUFS**, then play the section you want to measure. Momentary LUFS is also shown.
@@ -17,6 +17,8 @@ A transparent stereo/mono VST3 and macOS AU mix analyser with a **flat pink-nois
 - The tonic, auto/manual choice and manual reference level are saved with the DAW session. Solo is not saved with the session, and is cleared by closing the editor or changing key.
 
 Pink noise means approximately equal **power per octave**, not equal power per Hz. The spectrum divides local power by its bandwidth in octaves, so an ideal pink spectrum is horizontal. Many good mixes differ from this curve: consider the reference a starting point for tonal balance, not a mastering target or automatic EQ. LUFS-based matching assumes ideal pink noise from 20 Hz to 20 kHz with the same K-weighted loudness. It does not imply the analysed mix should match the reference at every frequency. Integrated loudness uses 400 ms windows 100 ms apart with an absolute gate and a histogram-approximated relative gate (0.1 LU resolution). It is not a certified broadcast loudness meter.
+
+**0.1.1:** Fixes an Apple Clang build error caused by the different unsigned types of `uint64_t` and `size_t`, and cleans up signedness warnings. No change to the audio or interface.
 
 ## Build and install on Apple Silicon macOS
 

@@ -112,7 +112,7 @@ public:
     explicit Editor(Processor& p):AudioProcessorEditor(p),proc(p){
         setLookAndFeel(&look);
         key.setComponentID("key");
-        for(int i=0;i<12;++i)key.addItem(yodo::noteNames[i],i+1);
+        for(std::size_t i=0;i<yodo::noteNames.size();++i)key.addItem(yodo::noteNames[i],static_cast<int>(i)+1);
         key.setTooltip("Song tonic. Octave boundaries follow this note; major/minor does not change them.");
         addAndMakeVisible(key);
         keyAttach=std::make_unique<AudioProcessorValueTreeState::ComboBoxAttachment>(proc.state,"key",key);
