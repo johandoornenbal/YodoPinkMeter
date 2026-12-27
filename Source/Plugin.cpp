@@ -175,8 +175,9 @@ public:
         g.setColour(Colour(0xff303b35));g.fillRoundedRectangle(14,14,width-28,height-28,12.f);
         g.setColour(Colour(panel));g.fillRoundedRectangle(16,16,width-32,height-32,11.f);
         g.setColour(Colour(teal));g.fillRoundedRectangle(31,28,4,43,2.f);
-        label(g,"Yodo PinkMeter",46,24,370,39,30.f,pale,true,juce::Justification::centredLeft);
-        label(g,"PINK-COMPENSATED SPECTRUM",48,64,400,17,12.f,muted,true,juce::Justification::centredLeft);
+        label(g,"Yodo PinkMeter",46,24,330,39,30.f,pale,true,juce::Justification::centredLeft);
+        label(g,"PINK-COMPENSATED SPECTRUM",48,64,326,17,12.f,muted,true,juce::Justification::centredLeft);
+        drawMatchScore(g);
         metric(g,568,"INTEGRATED",proc.integrated.load(),"LUFS");
         metric(g,758,"MOMENTARY",proc.momentary.load(),"LUFS");
         g.setColour(Colour(0xff405048));g.drawHorizontalLine(91,31.f,949.f);
@@ -341,6 +342,18 @@ private:
         label(g,value<=yodo::floorDb+.1f?"—":String(value,1),x+10,47,105,30,25.f,pale,true,juce::Justification::centredLeft);
         label(g,unit,x+112,48,65,28,12.f,muted,false,juce::Justification::centredRight);
     }
+    void drawMatchScore(juce::Graphics& g)const{
+        constexpr int x=380;
+        g.setColour(Colour(dark));g.fillRoundedRectangle(static_cast<float>(x),27.f,178.f,54.f,7.f);
+        label(g,"PINK MATCH /100",x+10,31,158,16,11.f,muted,true,juce::Justification::centredLeft);
+        const auto format=[](yodo::PinkMatch match){
+            return match.valid()?String(juce::roundToInt(match.score)):String("—");
+        };
+        label(g,"LIVE",x+10,49,32,25,10.f,muted,true,juce::Justification::centredLeft);
+        label(g,format(analysisView.liveScore),x+42,47,43,30,22.f,teal,true,juce::Justification::centredLeft);
+        label(g,"AVG",x+94,49,27,25,10.f,muted,true,juce::Justification::centredLeft);
+        label(g,format(analysisView.averageScore),x+122,47,46,30,22.f,mist,true,juce::Justification::centredLeft);
+    }
     void drawPlot(juce::Graphics& g,float ref){
         g.setColour(Colour(dark));g.fillRoundedRectangle(31.f,155.f,918.f,382.f,8.f);
         const int start=yodo::octaveFor(yodo::minHz,effectiveKey),active=proc.solo.load();
@@ -418,9 +431,13 @@ private:
         // A stop is authoritative immediately, even before the worker's
         // next publication. Never show a stale average from an old transport.
         const auto transport=proc.transport.view();
-        const bool active=transport.active(yodo::analysisNowMs());
+        const auto now=yodo::analysisNowMs();
+        const bool active=transport.active(now);
+        if(transport.lastBlockMs==0||(now>transport.lastBlockMs&&now-transport.lastBlockMs>yodo::transportTimeoutMs))
+            analysisView.liveScore={}; // no fresh audio to score
         if(!active||analysisView.epoch!=transport.epoch){
-            analysisView.haveAverage=false;analysisView.seconds=0.;
+            analysisView.haveAverage=false;analysisView.averageScore={};analysisView.seconds=0.;
+            if(analysisView.epoch!=transport.epoch)analysisView.liveScore={};
             if(active)analysisView.key={};
         }
         analysisView.playing=active;

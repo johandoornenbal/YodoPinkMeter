@@ -36,8 +36,16 @@ def freq(f):return f"{f/1000:.1f}k" if 1000<=f<10000 else f"{f/1000:.0f}k" if f>
 rect(14,14,W-28,H-28,"#303b35",r=12)
 rect(16,16,W-32,H-32,panel,r=11)
 rect(31,28,4,43,teal,r=2)
-text("Yodo PinkMeter",46,24,370,39,30,pale,True)
-text("PINK-COMPENSATED SPECTRUM",48,64,400,17,12,muted,True)
+text("Yodo PinkMeter",46,24,330,39,30,pale,True)
+text("PINK-COMPENSATED SPECTRUM",48,64,326,17,12,muted,True)
+rect(380,27,178,54,dark,r=7)
+text("PINK MATCH /100",390,31,158,16,11,muted,True)
+def score(v):
+    return str(math.floor(v+.5)) if v>=0 else "—"
+text("LIVE",390,49,32,25,10,muted,True)
+text(score(data.get("liveScore",-1)),422,47,43,30,22,teal,True)
+text("AVG",474,49,27,25,10,muted,True)
+text(score(data.get("avgScore",-1)),502,47,46,30,22,mist,True)
 for x,name,v in [(568,"INTEGRATED",data["integrated"]),(758,"MOMENTARY",data["momentary"])]:
     rect(x,27,190,54,dark,r=7)
     text(name,x+10,31,168,16,11,muted,True)

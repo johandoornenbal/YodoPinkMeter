@@ -15,6 +15,7 @@ struct AnalysisView {
     double seconds=0.;
     std::uint64_t epoch=0;
     KeyEstimate key{};
+    PinkMatch liveScore{},averageScore{};
 };
 
 // Lives with the processor rather than the editor. The worker traverses
@@ -48,6 +49,7 @@ class PlaybackAnalysis {
                 spectrum.prepare(rate);
                 detector.reset();
                 v.haveLive=v.haveAverage=false;v.seconds=0.;
+                v.liveScore=v.averageScore={};
                 if(playing||formatChanged)v.key={};
                 nextEnd=view.start+static_cast<std::uint64_t>(spectrum.windowSize());
                 previousRate=rate;previousEpoch=view.epoch;wasPlaying=playing;
@@ -76,12 +78,14 @@ class PlaybackAnalysis {
                 }
                 if(changed&&clock.view().epoch==view.epoch){
                     v.live=spectrum.values();v.average=spectrum.average();
+                    v.liveScore=spectrum.liveMatch();v.averageScore=spectrum.averageMatch();
                     v.haveLive=v.haveAverage=true;publish(v);
                 }
             }else if(const auto now=analysisNowMs();now-lastIdleUpdate>=55){
                 lastIdleUpdate=now;
                 if(spectrum.update(tap)){
                     v.live=spectrum.values();v.haveLive=true;
+                    v.liveScore=spectrum.liveMatch();v.averageScore={};
                     v.haveAverage=false;publish(v);
                 }
             }

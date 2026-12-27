@@ -20,6 +20,45 @@ struct Pink {
         b[6]=w*.115926;return static_cast<float>(out*.04);
     }
 };
+static void scoreChecks(){
+    std::array<float,spectrumPoints> flat{};
+    flat.fill(-30.f);
+    auto match=pinkMatch(flat,48000.);
+    check(match.valid()&&match.score>99.99f,"Ideal pink match");
+    flat.fill(-50.f);
+    check(pinkMatch(flat,48000.).score>99.99f,"Flat score independent of level");
+    flat.fill(floorDb);
+    check(!pinkMatch(flat,48000.).valid(),"Silence has no score");
+    check(pinkImportance(30.)<pinkImportance(100.)&&pinkImportance(100.)<pinkImportance(1000.),"Bass importance taper");
+    check(pinkImportance(18000.)<pinkImportance(8000.)&&pinkImportance(8000.)<pinkImportance(3000.),"Treble importance taper");
+    const auto bump=[](double center,float amount){
+        std::array<float,spectrumPoints> v{};
+        for(std::size_t i=0;i<v.size();++i){
+            const auto hz=freqAt(static_cast<double>(i)/(spectrumPoints-1));
+            const double distance=std::log2(hz/center);
+            v[i]=-35.f+amount*static_cast<float>(std::exp(-.5*distance*distance/.24/.24));
+        }
+        return v;
+    };
+    const auto mid=pinkMatch(bump(2500.,12.f),48000.);
+    const auto low=pinkMatch(bump(40.,12.f),48000.);
+    const auto high=pinkMatch(bump(15000.,12.f),48000.);
+    check(mid.score<low.score&&mid.score<high.score,"Same midrange deviation counts more than extremes");
+    check(pinkMatch(bump(2500.,3.f),48000.).score>mid.score,"Larger deviation lowers score");
+    check(pinkMatch(bump(2500.,-12.f),48000.).score<99.f,"Midrange cut lowers score");
+    auto raised=bump(2500.,12.f);for(auto& x:raised)x+=18.f;
+    check(std::abs(pinkMatch(raised,48000.).score-mid.score)<.001f,"Shaped score independent of level");
+    flat.fill(-35.f);
+    for(std::size_t i=0;i<flat.size();++i)
+        if(freqAt(static_cast<double>(i)/(spectrumPoints-1))>16000.*.49)flat[i]=floorDb;
+    check(pinkMatch(flat,16000.).score>99.99f,"Unavailable high frequencies ignored");
+    // A flat white-noise density rises by 3.01 dB/oct in the compensated graph.
+    for(std::size_t i=0;i<flat.size();++i)flat[i]=-50.f+static_cast<float>(10.*std::log10(freqAt(static_cast<double>(i)/(spectrumPoints-1))/20.));
+    const auto white=pinkMatch(flat,48000.);
+    check(white.score<65.f,"White-noise slope should not score like pink");
+    std::cout<<"Score checks: 12 dB bumps at low/mid/high "<<low.score<<"/"<<mid.score<<"/"<<high.score
+             <<"; white noise slope "<<white.score<<'\n';
+}
 static void playbackChecks(){
     TransportClock clock;
     clock.observe(true,1000,1234);const auto a=clock.view();
@@ -36,6 +75,8 @@ static void playbackChecks(){
     for(std::size_t i=0;i<signal.size();++i)signal[i]=static_cast<float>(.1*std::sin(2*pi*1000*i/48000.));
     tap.push(signal.data(),nullptr,static_cast<int>(signal.size()));
     check(spectrum.updateAt(tap,tap.count()),"First average frame");
+    check(spectrum.liveMatch().valid()&&spectrum.liveMatch().score<25.f,"A sine is not pink");
+    check(spectrum.averageMatch().valid(),"Average score present");
     const auto first=spectrum.average();
     const auto peak=static_cast<std::size_t>(std::distance(first.begin(),std::max_element(first.begin(),first.end())));
     for(auto& x:signal)x*=2;
@@ -44,6 +85,11 @@ static void playbackChecks(){
     check(spectrum.averageFrames()==2,"Average frame count");
     check(std::abs(spectrum.average()[peak]-first[peak]-10.*std::log10(2.5))<.035,"Average must be linear power");
     spectrum.clearAverage();check(spectrum.averageFrames()==0&&spectrum.average()[peak]==floorDb,"Average reset");
+    check(!spectrum.averageMatch().valid(),"Average score reset");
+    std::fill(signal.begin(),signal.end(),0.f);
+    tap.push(signal.data(),nullptr,static_cast<int>(signal.size()));
+    check(spectrum.updateAt(tap,tap.count(),false)&&!spectrum.liveMatch().valid(),"Silent frame hides live score despite smoothing");
+    for(std::size_t i=0;i<signal.size();++i)signal[i]=static_cast<float>(.1*std::sin(2*pi*1000*i/48000.));
     check(!spectrum.updateAt(tap,tap.count()+1),"Cannot analyse future samples");
 
     // Worker is running without an editor. Stop/start control comes from
@@ -59,13 +105,13 @@ static void playbackChecks(){
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }return false;
     };
-    check(waitFor([](const AnalysisView& v){return v.haveAverage&&v.seconds>3.;},true),"Background average catches up without editor");
+    check(waitFor([](const AnalysisView& v){return v.haveAverage&&v.averageScore.valid()&&v.liveScore.valid()&&v.seconds>3.;},true),"Background average catches up without editor");
     host.observe(false,analysisNowMs(),song.count());
-    check(waitFor([](const AnalysisView& v){return !v.playing&&!v.haveAverage&&v.seconds==0.;},false),"Background clears on stop");
+    check(waitFor([](const AnalysisView& v){return !v.playing&&!v.haveAverage&&!v.averageScore.valid()&&v.seconds==0.;},false),"Background clears on stop");
     host.observe(true,analysisNowMs(),song.count());
     song.push(signal.data(),nullptr,static_cast<int>(signal.size()));
-    check(waitFor([](const AnalysisView& v){return v.haveAverage&&v.seconds<1.;},true),"New playback resets previous average");
-    check(waitFor([](const AnalysisView& v){return !v.haveAverage&&!v.playing;},false),"Background clears after callbacks stop");
+    check(waitFor([](const AnalysisView& v){return v.haveAverage&&v.averageScore.valid()&&v.seconds<1.;},true),"New playback resets previous average");
+    check(waitFor([](const AnalysisView& v){return !v.haveAverage&&!v.averageScore.valid()&&!v.playing;},false),"Background clears after callbacks stop");
 }
 static void keyChecks(){
     KeyDetector detector;Chroma silence{},uniform{};uniform.fill(1.);
@@ -97,7 +143,7 @@ static void keyChecks(){
 }
 
 int main()try{
-    playbackChecks();keyChecks();
+    scoreChecks();playbackChecks();keyChecks();
     SoloSelection solo;
     check(solo.effective()==-1,"Initially full mix");
     solo.click(52);check(solo.effective()==52,"Click latches octave");
@@ -149,7 +195,7 @@ int main()try{
     for(int block=0;block<1875;++block){
         for(int i=0;i<256;++i){left[i]=l.tick();right[i]=r.tick();meter.push(left[i],right[i],true);}
         tap.push(left.data(),right.data(),256);
-        if(block%12==0)spectrum.update(tap);
+        if(block%12==0)spectrum.updateAt(tap,tap.count());
     }
     const auto& v=spectrum.values();float ref=matchedReference(meter.integrated(),48000.);
     std::array<double,6> oct{};
@@ -157,6 +203,8 @@ int main()try{
         double e=0.;int count=0;for(int i=0;i<spectrumPoints;++i){double f=freqAt(double(i)/(spectrumPoints-1));if(f>=125.*std::exp2(o)&&f<250.*std::exp2(o)){e+=energy(v[i]);++count;}}
         oct[o]=db(e/count);check(std::abs(oct[o]-ref)<3.5,"Pink compensated trace or reference calibration");
     }
+    check(spectrum.liveMatch().score>95.f&&spectrum.averageMatch().score>95.f,"Measured pink signal scores close to 100");
+    std::cout<<"Pink match live/average "<<spectrum.liveMatch().score<<"/"<<spectrum.averageMatch().score<<'\n';
     std::cout<<"Pink reference "<<ref<<" dB/oct; measured octave means:";
     for(auto x:oct)std::cout<<" "<<x;
     std::cout<<"\nDSP checks passed\n";

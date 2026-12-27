@@ -25,6 +25,57 @@ inline int octaveFor(double hz,int key) {
 }
 inline float db(double v) {return static_cast<float>(std::max<double>(floorDb,10.*std::log10(std::max(v,1.e-20))));}
 inline double energy(float level) {return std::pow(10.,level/10.);}
+// Perceptual importance for spectral-shape errors, NOT a filter or a
+// sound-level measurement. Start with the IEC A-response magnitude,
+// soften its low-level weighting for musical bass, and taper upper treble.
+inline double pinkImportance(double hz) {
+    const auto aResponse=[](double f) {
+        const double f2=f*f,p=12194.*12194.;
+        return p*f2*f2/((f2+20.6*20.6)*std::sqrt((f2+107.7*107.7)*(f2+737.9*737.9))*(f2+p));
+    };
+    const double ratio=hz/12000.;
+    return std::pow(aResponse(hz)/aResponse(1000.),.7)/std::sqrt(1.+ratio*ratio*ratio*ratio);
+}
+struct PinkMatch {
+    float score=-1.f,errorDb=0.f;
+    bool valid()const noexcept{return score>=0.f;}
+};
+constexpr float scoreSilenceDb=-85.f;
+// Equal logarithmic bands (~1/3 octave), linear-power averaging. Match
+// the overall perceptually weighted power first, so fader changes and
+// dragging the visual reference do not change the tonal-balance metric.
+inline PinkMatch pinkMatch(const std::array<float,spectrumPoints>& curve,double rate) {
+    constexpr std::size_t bands=30,pointsPerBand=spectrumPoints/bands;
+    static_assert(bands*pointsPerBand==spectrumPoints);
+    std::array<double,bands> levels{},weights{};
+    double powerSum=0.,weightSum=0.,peak=0.;
+    const double limit=std::min(maxHz,rate*.49);
+    for(std::size_t b=0;b<bands;++b){
+        const auto first=b*pointsPerBand,last=first+pointsPerBand-1;
+        if(freqAt(static_cast<double>(last)/(spectrumPoints-1))>limit)break;
+        double power=0.;
+        for(auto i=first;i<=last;++i){
+            if(!std::isfinite(curve[i]))return {};
+            power+=energy(curve[i]);
+        }
+        power/=static_cast<double>(pointsPerBand);
+        const double hz=freqAt((static_cast<double>(first)+static_cast<double>(last))*.5/(spectrumPoints-1));
+        const double weight=pinkImportance(hz);
+        levels[b]=power;weights[b]=weight;
+        peak=std::max(peak,power);powerSum+=weight*power;weightSum+=weight;
+    }
+    if(weightSum<=0.||peak<energy(scoreSilenceDb))return {};
+    const double reference=powerSum/weightSum;
+    double sum=0.;
+    for(std::size_t b=0;b<bands;++b)if(weights[b]>0.){
+        // A 60 dB relative floor makes deep nulls finite and avoids
+        // amplifying numerical FFT noise into an arbitrary penalty.
+        const double residual=10.*std::log10(std::max(levels[b],peak*1.e-6)/reference);
+        sum+=weights[b]*residual*residual;
+    }
+    const double error=std::sqrt(sum/weightSum),scaled=error/6.;
+    return {static_cast<float>(100.*std::exp(-.5*scaled*scaled)),static_cast<float>(error)};
+}
 struct Coeff {double b0=1.,b1=0.,b2=0.,a1=0.,a2=0.;
     double power(double rate,double freq) const {
         const auto z=std::polar(1.,-2.*pi*freq/rate);
@@ -296,6 +347,7 @@ class Spectrum {
     Chroma chroma{};
     std::uint64_t cursor=0;
     bool initial=true;
+    double instantaneousPeak=0.;
     double cumulative(double bin)const {
         bin=std::clamp(bin,0.,static_cast<double>(prefix.size()-1));
         const auto i=static_cast<std::size_t>(bin);
@@ -306,7 +358,7 @@ public:
     void prepare(double sr) {
         rate=sr;std::size_t n=sr>128000.?131072:sr>64000.?65536:32768;
         buffer.resize(n);twiddle.resize(n/2);window.resize(n);reverse.resize(n);prefix.resize(n/2+1);
-        windowPower=0.;cursor=0;initial=true;smooth.fill(0.);display.fill(floorDb);clearAverage();
+        windowPower=0.;cursor=0;initial=true;instantaneousPeak=0.;smooth.fill(0.);display.fill(floorDb);clearAverage();
         for(std::size_t i=0;i<n;++i){window[i]=.5-.5*std::cos(2.*pi*i/n);windowPower+=window[i]*window[i];
             std::size_t r=0,v=i;for(auto k=n;k>1;k>>=1){r=(r<<1)|(v&1);v>>=1;}reverse[i]=r;}
         for(std::size_t i=0;i<n/2;++i)twiddle[i]=std::polar(1.,-2.*pi*i/n);
@@ -315,6 +367,8 @@ public:
     std::size_t windowSize()const noexcept{return buffer.size();}
     std::uint64_t averageFrames()const noexcept{return frames;}
     const auto& average()const noexcept{return meanDisplay;}
+    PinkMatch liveMatch()const{return instantaneousPeak<energy(scoreSilenceDb)?PinkMatch{}:pinkMatch(display,rate);}
+    PinkMatch averageMatch()const{return frames?pinkMatch(meanDisplay,rate):PinkMatch{};}
     const auto& pitchClasses()const noexcept{return chroma;}
     bool update(const SpectrumTap& tap) {
         if(buffer.empty()||!tap.snapshot(buffer,cursor))return false;
@@ -342,6 +396,7 @@ private:
         prefix[n/2]=prefix[n/2-1];
         const double binHz=rate/n;
         if(accumulate)++frames;
+        instantaneousPeak=0.;
         for(std::size_t i=0;i<display.size();++i) {
             const double hz=freqAt(static_cast<double>(i)/(spectrumPoints-1));
             if(hz>=rate*.49){display[i]=floorDb;continue;}
@@ -349,6 +404,7 @@ private:
             const double lo=std::max(binHz*.5,std::min(hz/std::exp2(1./12),hz-binHz));
             const double hi=std::min(rate*.499,std::max(hz*std::exp2(1./12),hz+binHz));
             const double e=std::max(0.,cumulative(hi/binHz-.5)-cumulative(lo/binHz-.5))/std::log2(hi/lo);
+            instantaneousPeak=std::max(instantaneousPeak,e);
             smooth[i]=initial?e:smooth[i]+.16*(e-smooth[i]);
             display[i]=db(smooth[i]);
             // Average linear octave power, never averaged logarithms or the

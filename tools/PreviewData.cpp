@@ -20,5 +20,5 @@ int main(int argc,char** argv){
     bool first=true;for(auto v:spectrum.values()){if(!first)std::cout<<",";std::cout<<v;first=false;}std::cout<<"],\"average\":[";
     first=true;for(auto v:spectrum.average()){if(!first)std::cout<<",";std::cout<<v;first=false;}
     auto key=detector.current();
-    std::cout<<"],\"tonic\":"<<key.tonic<<",\"minor\":"<<(key.minor?"true":"false")<<",\"seconds\":"<<(next-static_cast<std::uint64_t>(4000))/48000.<<"}\n";
+    std::cout<<"],\"liveScore\":"<<spectrum.liveMatch().score<<",\"avgScore\":"<<spectrum.averageMatch().score<<",\"tonic\":"<<key.tonic<<",\"minor\":"<<(key.minor?"true":"false")<<",\"seconds\":"<<(next-static_cast<std::uint64_t>(4000))/48000.<<"}\n";
 }
