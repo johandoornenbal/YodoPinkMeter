@@ -2,6 +2,10 @@
 
 A transparent stereo/mono VST3 and macOS AU mix analyser with a **flat pink-noise reference**, integrated LUFS matching and key-aligned octave audition and latchable solo.
 
+![YodoPinkMeter interface with E3–E4 soloed and E5–E6 hovered](docs/YodoPinkMeter-solo-preview.png)
+
+*Rendered interface preview using measured synthetic test data; the gold headphone marks the soloed octave.*
+
 ## First version (0.1.0)
 
 - Put YodoPinkMeter on the master bus (normally after the mix processing) or on a track.
