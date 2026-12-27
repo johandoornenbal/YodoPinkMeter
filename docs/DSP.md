@@ -1,0 +1,11 @@
+# Signal flow and calibration
+
+Input -> raw stereo spectrum tap and K-weighted loudness -> dry / octave solo or momentary audition -> output.
+
+The packed stereo FFT is calculated on the editor timer, not the audio thread. It uses a Hann window with power correction, 32768 samples at 44.1/48 kHz, 65536 at 88.2/96 kHz, and 131072 above 128 kHz. A bounded latest-sample ring uses atomic float access. The graph estimates energy in one-sixth-octave regions (with a minimum two-bin bandwidth at low frequency), normalises by the region's bandwidth in octaves, and smooths power over time. Left and right power are summed; a mono track is measured once, not duplicated. Bins above Nyquist are hidden.
+
+Given a flat pink spectrum with octave power P, its expected K-weighted power is P times the log-frequency integral of the squared K-weighting response between 20 Hz and 20 kHz (bounded by Nyquist). The LUFS reference is therefore integrated loudness minus the K-weighted pink correction, which is approximately 10.7 dB at 48 kHz. The pink line is a comparison line, not a generator.
+
+Integrated loudness applies a K-weighting shelf and RLB high-pass, stereo power summation, and 400 ms mean-square windows with 75% overlap. It gates below -70 LUFS and then below 10 LU relative to the absolute-gated average. An energy histogram at 0.1 LU resolution bounds memory usage over arbitrary song lengths. Silence does not drag the measured integrated level to zero. This is a practical approximation of the BS.1770 measurement, not a certified compliance meter.
+
+Audition selects the octave containing the clicked frequency relative to the selected tonic and A4=440 Hz. Two cascaded biquads per edge form fourth-order Butterworth high-pass and low-pass filters. A linear 15 ms fade between dry and filtered output avoids abrupt changes. Switching bands fades through dry and resets the new filters. Both latchable headphone solo and hold audition select a single band and use the same DSP. Hold audition temporarily overrides a latch, then restores it. Neither affects metering or is persisted. The latch clears when the editor closes, song key changes or processor state is reset. No limiter, gain change, latency or noise injection is present during normal listening.
