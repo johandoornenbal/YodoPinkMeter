@@ -39,7 +39,7 @@ rect(31,28,4,43,teal,r=2)
 text("Yodo PinkMeter",46,24,330,39,30,pale,True)
 text("PINK-COMPENSATED SPECTRUM",48,64,326,17,12,muted,True)
 rect(380,27,178,54,dark,r=7)
-text("PINK MATCH /100",390,31,158,16,11,muted,True)
+text("TONAL MATCH /100",390,31,158,16,11,muted,True)
 def score(v):
     return str(math.floor(v+.5)) if v>=0 else "—"
 text("LIVE",390,49,32,25,10,muted,True)

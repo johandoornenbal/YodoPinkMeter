@@ -41,14 +41,25 @@ struct PinkMatch {
     bool valid()const noexcept{return score>=0.f;}
 };
 constexpr float scoreSilenceDb=-85.f;
-// Equal logarithmic bands (~1/3 octave), linear-power averaging. Match
-// the overall perceptually weighted power first, so fader changes and
-// dragging the visual reference do not change the tonal-balance metric.
+// Smooth broadband acoustic target in dB/octave relative to ideal pink.
+// The three bends approximate natural bass and treble roll-off; they
+// contain no recording-specific bins or time/pitch information.
+inline double warmTargetDb(double hz) {
+    const double low=100./hz,high=hz/1000.,air=hz/14000.;
+    const double air2=air*air,air4=air2*air2;
+    return -10.*(std::log10(1.+low*low*low*low)+std::log10(1.+high*high)
+                 +std::log10(1.+air4*air4));
+}
+// Equal logarithmic bands (~1/3 octave), linear-power averaging.
+// Compare to a bounded range from flat pink to warm acoustic balance.
+// Each candidate is independently level matched; the smallest weighted
+// residual determines the score. The displayed gold pink line is unchanged.
 inline PinkMatch pinkMatch(const std::array<float,spectrumPoints>& curve,double rate) {
     constexpr std::size_t bands=30,pointsPerBand=spectrumPoints/bands;
     static_assert(bands*pointsPerBand==spectrumPoints);
-    std::array<double,bands> levels{},weights{};
-    double powerSum=0.,weightSum=0.,peak=0.;
+    std::array<double,bands> levels{},weights{},warm{};
+    double weightSum=0.,peak=0.;
+    std::size_t used=0;
     const double limit=std::min(maxHz,rate*.49);
     for(std::size_t b=0;b<bands;++b){
         const auto first=b*pointsPerBand,last=first+pointsPerBand-1;
@@ -61,19 +72,31 @@ inline PinkMatch pinkMatch(const std::array<float,spectrumPoints>& curve,double 
         power/=static_cast<double>(pointsPerBand);
         const double hz=freqAt((static_cast<double>(first)+static_cast<double>(last))*.5/(spectrumPoints-1));
         const double weight=pinkImportance(hz);
-        levels[b]=power;weights[b]=weight;
-        peak=std::max(peak,power);powerSum+=weight*power;weightSum+=weight;
+        levels[b]=power;weights[b]=weight;warm[b]=warmTargetDb(hz);
+        peak=std::max(peak,power);weightSum+=weight;++used;
     }
     if(weightSum<=0.||peak<energy(scoreSilenceDb))return {};
-    const double reference=powerSum/weightSum;
-    double sum=0.;
-    for(std::size_t b=0;b<bands;++b)if(weights[b]>0.){
-        // A 60 dB relative floor makes deep nulls finite and avoids
-        // amplifying numerical FFT noise into an arbitrary penalty.
-        const double residual=10.*std::log10(std::max(levels[b],peak*1.e-6)/reference);
-        sum+=weights[b]*residual*residual;
+    std::array<double,bands> clippedDb{};
+    for(std::size_t b=0;b<used;++b)
+        clippedDb[b]=10.*std::log10(std::max(levels[b],peak*1.e-6));
+    double best=std::numeric_limits<double>::infinity();
+    // A single broadband warmth parameter, not arbitrary per-band EQ.
+    // 0 = pink, 1 = warm endpoint. Fixed grid keeps the result deterministic.
+    for(int step=0;step<=10;++step){
+        const double blend=step/10.;
+        double powerSum=0.;
+        for(std::size_t b=0;b<used;++b)
+            powerSum+=weights[b]*levels[b]*std::pow(10.,-blend*warm[b]/10.);
+        if(powerSum<=0.)continue;
+        const double levelDb=10.*std::log10(powerSum/weightSum);
+        double sum=0.;
+        for(std::size_t b=0;b<used;++b){
+            const double residual=clippedDb[b]-blend*warm[b]-levelDb;
+            sum+=weights[b]*residual*residual;
+        }
+        best=std::min(best,sum/weightSum);
     }
-    const double error=std::sqrt(sum/weightSum),scaled=error/6.;
+    const double error=std::sqrt(best),scaled=error/6.;
     return {static_cast<float>(100.*std::exp(-.5*scaled*scaled)),static_cast<float>(error)};
 }
 struct Coeff {double b0=1.,b1=0.,b2=0.,a1=0.,a2=0.;

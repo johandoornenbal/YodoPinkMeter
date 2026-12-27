@@ -56,6 +56,32 @@ static void scoreChecks(){
     for(std::size_t i=0;i<flat.size();++i)flat[i]=-50.f+static_cast<float>(10.*std::log10(freqAt(static_cast<double>(i)/(spectrumPoints-1))/20.));
     const auto white=pinkMatch(flat,48000.);
     check(white.score<65.f,"White-noise slope should not score like pink");
+    // Independent piecewise roll-off models with a broad acoustic balance.
+    // This is a synthetic spectrum, not a stored reference recording.
+    std::array<float,spectrumPoints> acoustic{},moderate{},muddy{},harsh{},hollow{},dull{};
+    for(std::size_t i=0;i<acoustic.size();++i){
+        const auto f=freqAt(static_cast<double>(i)/(spectrumPoints-1));
+        const double roll=-12.*std::max(0.,std::log2(100./f))
+                          -6.*std::max(0.,std::log2(f/1000.))
+                          -24.*std::max(0.,std::log2(f/14000.));
+        acoustic[i]=static_cast<float>(-30.+roll);
+        moderate[i]=static_cast<float>(-30.+roll*.5);
+        const double d=std::log2(f/2500.);
+        muddy[i]=acoustic[i]+static_cast<float>(15./(1.+std::pow(f/250.,4.)));
+        harsh[i]=acoustic[i]+static_cast<float>(12.*std::exp(-.5*d*d/.4/.4));
+        hollow[i]=acoustic[i]-static_cast<float>(15.*std::exp(-.5*d*d/.6/.6));
+        dull[i]=acoustic[i]-static_cast<float>(6.*std::max(0.,std::log2(f/1000.)));
+    }
+    const auto warm=pinkMatch(acoustic,48000.);
+    check(warm.score>95.f&&pinkMatch(moderate,48000.).score>95.f,"Natural acoustic and intermediate roll-off");
+    check(pinkMatch(muddy,48000.).score<warm.score-15.f,"Strong bass buildup");
+    check(pinkMatch(harsh,48000.).score<warm.score-10.f,"Strong harsh peak");
+    check(pinkMatch(hollow,48000.).score<warm.score-15.f,"Wide midrange deficit");
+    check(pinkMatch(dull,48000.).score<warm.score-30.f,"Excessively dark mix");
+    for(auto& v:acoustic)v+=15.f;
+    check(std::abs(pinkMatch(acoustic,48000.).score-warm.score)<.001f,"Warm score independent of gain");
+    std::cout<<"Warm/muddy/harsh/hollow/dull "<<warm.score<<"/"<<pinkMatch(muddy,48000.).score<<"/"
+             <<pinkMatch(harsh,48000.).score<<"/"<<pinkMatch(hollow,48000.).score<<"/"<<pinkMatch(dull,48000.).score<<'\n';
     std::cout<<"Score checks: 12 dB bumps at low/mid/high "<<low.score<<"/"<<mid.score<<"/"<<high.score
              <<"; white noise slope "<<white.score<<'\n';
 }

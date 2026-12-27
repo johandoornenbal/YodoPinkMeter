@@ -345,7 +345,7 @@ private:
     void drawMatchScore(juce::Graphics& g)const{
         constexpr int x=380;
         g.setColour(Colour(dark));g.fillRoundedRectangle(static_cast<float>(x),27.f,178.f,54.f,7.f);
-        label(g,"PINK MATCH /100",x+10,31,158,16,11.f,muted,true,juce::Justification::centredLeft);
+        label(g,"TONAL MATCH /100",x+10,31,158,16,11.f,muted,true,juce::Justification::centredLeft);
         const auto format=[](yodo::PinkMatch match){
             return match.valid()?String(juce::roundToInt(match.score)):String("—");
         };

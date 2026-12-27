@@ -12,7 +12,7 @@ Given a flat pink spectrum with octave power P, its expected K-weighted power is
 
 Integrated loudness applies a K-weighting shelf and RLB high-pass, stereo power summation, and 400 ms mean-square windows with 75% overlap. It gates below -70 LUFS and then below 10 LU relative to the absolute-gated average. An energy histogram at 0.1 LU resolution bounds memory usage over arbitrary song lengths. Silence does not drag the measured integrated level to zero. This is a practical approximation of the BS.1770 measurement, not a certified compliance meter.
 
-## Perceptual pink-match score
+## Perceptual tonal-match score
 
 A flat pink-compensated spectrum represents equal energy per octave. A simple unweighted error would give deep bass or extreme treble the same importance as the more sensitive midrange. The score instead uses an original, ear-inspired weighting:
 
@@ -22,14 +22,28 @@ A flat pink-compensated spectrum represents equal energy per octave. A simple un
 
 This is not a standardised psychoacoustic model or a claim that all good mixes are pink. Commercial tonal-balance tools also offer [different targets for different reference material and genres](https://downloads.izotope.com/docs/tonal-balance-control/meters-and-target-curves/index.html). The chosen weighting and the score scale are intentionally heuristic, designed to be useful as an EQ/tonal-balance guide rather than a hearing test or a universal mix-quality rating.
 
+### Warm acoustic calibration (v0.3.1)
+
+A single flat-pink target penalised the natural low-bass and high-treble roll-off of acoustic mixes. The uploaded reference recording of Norah Jones' *Don't Know Why* was measured with the same FFT, smoothing and playback-average code used in the plugin. Its full-track score was 26.77 on the original metric, even though its tonal balance is the user's preferred reference. The calibrated score is 90.54 at both 44.1 kHz (the source rate) and 48 kHz. No audio, score-per-frame data, recording-specific spectral bins or other recording assets are included in this repository.
+
+The score now compares against a bounded **family of broad curves**: ideal pink at one end and a smooth warm acoustic spectrum at the other. The warm endpoint is defined analytically by three broad frequency bends, not by reproducing the reference recording's individual spectral peaks:
+
+`W(f) = -10 * [log10(1+(100/f)^4) + log10(1+(f/1000)^2) + log10(1+(f/14000)^8)]`
+
+A single warmth parameter a in {0, 0.1, ..., 1} selects a candidate offset a * W(f). The three bends allow low-bass roll-off, a natural decline through the upper mids/treble, and a steeper decline at the very top. The shape has no individually fitted bands. The best candidate determines the score. Positive treble slopes, strong peaks, deep holes and excessive darkening remain penalised. The gold horizontal reference and its LUFS level matching still represent ideal pink noise.
+
 The algorithm operates on the same live and averaged octave-power spectra already displayed:
 
 1. Combine the logarithmically spaced spectrum points into 30 approximately one-third-octave bands by averaging linear powers. Exclude bands that extend beyond the available analysis range (49% of the sample rate).
-2. Calculate each band's importance at its geometric centre frequency using the softened A response and treble taper above. Match the reference to the weighted arithmetic mean of band powers. This matches the measured spectral shape independently of overall gain; the score is deliberately independent of the draggable visual reference and its LUFS auto-match setting.
-3. Calculate the weighted RMS difference in dB from that matched pink reference. Clamp extremely deep nulls to 60 dB below the strongest band for numerical stability.
-4. Map the weighted RMS error E to a score: `100 * exp(-0.5 * (E / 6)^2)`. For orientation, 0, 3, 6, 9 and 12 dB give 100, 88, 61, 32 and 14 respectively. The 6 dB scale is a design choice, not a published perceptual grading threshold.
+2. Calculate each band's importance at its geometric centre frequency using the softened A response and treble taper above. For each of the 11 candidate curves, divide the measured band powers by the candidate powers and calculate their perceptually weighted arithmetic mean. This gives a level-matched candidate independent of overall gain or the draggable visual reference.
+3. Calculate the weighted RMS difference in dB from each level-matched candidate. Clamp extremely deep nulls to 60 dB below the strongest band for numerical stability. Use the smallest weighted RMS error E.
+4. Map E to a score: `100 * exp(-0.5 * (E / 6)^2)`. For orientation, 0, 3, 6, 9 and 12 dB give 100, 88, 61, 32 and 14 respectively. Ideal pink can still reach 100; an ideal smooth warm curve can as well. The 6 dB scale is a design choice.
 5. The live score follows the existing smoothed live trace (roughly a half-second time constant during playback). The average score is recomputed from the accumulated linear-power spectrum, not the arithmetic mean of individual scores. A silent/near-silent analysis frame (peak below -85 dB/oct) hides the live score even while the spectrum smoothing decays; an all-silent average also has no score. The playback average score clears with its spectrum on stop. Both scores use the input before audition and run on the analysis worker, leaving the audio thread untouched.
 
-Validation: on the deterministic synthetic signals in the test suite, ideal pink is near 100; white noise's rising octave-power slope scores about 53. An identical narrow, 12 dB Gaussian-shaped boost centred at 40 Hz, 2.5 kHz and 15 kHz gives roughly 99, 84 and 95 respectively. Tests also cover cuts, gain changes, single sine, silence, Nyquist exclusion, and average lifecycle.
+Validation: on the deterministic synthetic signals in the test suite, ideal pink is near 100; white noise's rising octave-power slope scores about 53. An identical narrow, 12 dB Gaussian-shaped boost centred at 40 Hz, 2.5 kHz and 15 kHz gives roughly 99, 84 and 95 respectively. An independently constructed warm acoustic spectrum scores about 99; deliberate 15 dB bass buildup, 12 dB harsh peak, 15 dB wide midrange deficit and excessive high-end roll-off lower the score to approximately 66, 78, 64 and 35. Tests also cover gain changes, single sine, silence, Nyquist exclusion, and average lifecycle.
+
+As a separate offline check using the uploaded recording, a +12 dB peak at 2.5 kHz (Q=1), a +15 dB bass shelf at 250 Hz, and a -18 dB treble shelf at 1.5 kHz gave scores of 65.44, 71.66 and 25.29 respectively. The original recording scored 90.54. These are aggregate measurements only.
+
+This is calibrated to one real acoustic reference plus synthetic stress tests. It has not yet been validated against a broad collection of genres, listening levels or preferences. A low score is a prompt to investigate, not an instruction to EQ a mix until it reaches 100.
 
 Audition selects the octave containing the clicked frequency relative to the selected tonic and A4=440 Hz. Two cascaded biquads per edge form fourth-order Butterworth high-pass and low-pass filters. A linear 15 ms fade between dry and filtered output avoids abrupt changes. Switching bands fades through dry and resets the new filters. Both latchable headphone solo and hold audition select a single band and use the same DSP. Hold audition temporarily overrides a latch, then restores it. Neither affects metering or is persisted. The latch clears when the editor closes, song key changes or processor state is reset. No limiter, gain change, latency or noise injection is present during normal listening.
