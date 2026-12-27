@@ -6,6 +6,7 @@
 #include <complex>
 #include <cstdint>
 #include <limits>
+#include <iterator>
 #include <memory>
 #include <vector>
 
@@ -166,6 +167,92 @@ public:
     }
 };
 
+// A transport epoch is changed only by the audio/host lifecycle thread.
+// The analyser reads a consistent snapshot; no audio-thread locking is needed.
+constexpr std::uint64_t transportTimeoutMs=750;
+struct TransportView {
+    std::uint64_t epoch=0,start=0,lastBlockMs=0;
+    bool playing=false;
+    bool active(std::uint64_t now) const noexcept {
+        return playing && (now<=lastBlockMs || now-lastBlockMs<=transportTimeoutMs);
+    }
+};
+class TransportClock {
+    std::atomic<std::uint64_t> sequence{0},first{0},last{0};
+    std::atomic<bool> rolling{false};
+    void transition(bool play,std::uint64_t at) noexcept {
+        sequence.fetch_add(1,std::memory_order_acq_rel);
+        first.store(at,std::memory_order_relaxed);
+        rolling.store(play,std::memory_order_relaxed);
+        sequence.fetch_add(1,std::memory_order_release);
+    }
+public:
+    void reset(std::uint64_t at=0) noexcept {transition(false,at);last.store(0,std::memory_order_release);}
+    void observe(bool play,std::uint64_t now,std::uint64_t at) noexcept {
+        const auto previous=last.exchange(now,std::memory_order_acq_rel);
+        const bool expired=now>previous && now-previous>transportTimeoutMs;
+        if(play!=rolling.load(std::memory_order_relaxed)||(play&&expired))transition(play,at);
+    }
+    TransportView view() const noexcept {
+        for(;;){
+            const auto before=sequence.load(std::memory_order_acquire);
+            if(before&1u)continue;
+            TransportView v{before/2,first.load(std::memory_order_relaxed),
+                last.load(std::memory_order_acquire),rolling.load(std::memory_order_relaxed)};
+            if(before==sequence.load(std::memory_order_acquire))return v;
+        }
+    }
+};
+
+using Chroma=std::array<double,12>;
+struct KeyEstimate {
+    int tonic=-1;bool minor=false;float confidence=0.f;
+};
+class KeyDetector {
+    Chroma accumulated{};
+    unsigned observations=0,streak=0;
+    int candidate=-1;
+    KeyEstimate estimate{};
+    static constexpr Chroma major{6.35,2.23,3.48,2.33,4.38,4.09,2.52,5.19,2.39,3.66,2.29,2.88};
+    static constexpr Chroma minor{6.33,2.68,3.52,5.38,2.60,3.53,2.54,4.75,3.98,2.69,3.34,3.17};
+    static double correlation(const Chroma& features,const Chroma& profile,int tonic){
+        double fx=0.,px=0.;
+        for(std::size_t i=0;i<12;++i){fx+=features[i];px+=profile[i];}
+        fx/=12.;px/=12.;
+        double cross=0.,f2=0.,p2=0.;
+        for(std::size_t i=0;i<12;++i){
+            const double a=features[(i+static_cast<std::size_t>(tonic))%12]-fx,b=profile[i]-px;
+            cross+=a*b;f2+=a*a;p2+=b*b;
+        }
+        return f2>1.e-16?cross/std::sqrt(f2*p2):0.;
+    }
+public:
+    void reset()noexcept{accumulated.fill(0.);observations=streak=0;candidate=-1;estimate={};}
+    KeyEstimate push(const Chroma& frame){
+        double total=0.;for(auto v:frame)total+=v;
+        if(total<1.e-9)return estimate;
+        for(std::size_t i=0;i<12;++i)accumulated[i]+=frame[i]/total;
+        ++observations;
+        if(observations<24)return estimate;
+        Chroma mean{};for(std::size_t i=0;i<12;++i)mean[i]=accumulated[i]/observations;
+        const auto range=std::minmax_element(mean.begin(),mean.end());
+        // Unpitched or almost uniform input has no useful tonic.
+        if(*range.second-*range.first<.035){candidate=-1;streak=0;return estimate;}
+        std::array<double,24> scores{};
+        for(int i=0;i<24;++i)scores[static_cast<std::size_t>(i)]=correlation(mean,i<12?major:minor,i%12);
+        const int best=static_cast<int>(std::distance(scores.begin(),std::max_element(scores.begin(),scores.end())));
+        const double top=scores[static_cast<std::size_t>(best)];
+        double other=-1.;
+        for(int i=0;i<24;++i)if(i%12!=best%12)other=std::max(other,scores[static_cast<std::size_t>(i)]);
+        const double gap=top-other;
+        if(top<.46||gap<.035){candidate=-1;streak=0;return estimate;}
+        if(candidate==best)++streak;else{candidate=best;streak=1;}
+        if(streak>=5)estimate={best%12,best>=12,static_cast<float>(std::clamp(gap/.25,0.,1.))};
+        return estimate;
+    }
+    const KeyEstimate& current()const noexcept{return estimate;}
+};
+
 // Producer writes the newest raw input samples, the editor reads a snapshot.
 // Atomic floats keep the snapshot race-free under transport or editor changes.
 // The writer never waits for the GUI and only publishes complete blocks.
@@ -182,14 +269,19 @@ public:
         end.store(at+static_cast<unsigned>(n),std::memory_order_release);
     }
     std::uint64_t count()const{return end.load(std::memory_order_acquire);}
-    bool snapshot(std::vector<std::complex<double>>& out,std::uint64_t& cursor) const {
-        // On Apple Clang, uint64_t and size_t are distinct unsigned types.
-        const std::uint64_t last=count();
+    static constexpr std::size_t safeHistory=capacity/2;
+    bool snapshotAt(std::vector<std::complex<double>>& out,std::uint64_t last) const {
         const std::size_t n=out.size();
-        if(last<n || last==cursor)return false;
+        const auto written=count();
+        if(last<n||last>written)return false;
         const auto first=last-static_cast<std::uint64_t>(n);
+        if(written-first>safeHistory)return false;
         for(std::size_t i=0;i<n;++i){auto& f=ring[(first+i)&mask];out[i]={f.l.load(std::memory_order_relaxed),f.r.load(std::memory_order_relaxed)};}
-        if(count()-first>capacity/2)return false;
+        return count()-first<=safeHistory;
+    }
+    bool snapshot(std::vector<std::complex<double>>& out,std::uint64_t& cursor) const {
+        const auto last=count();
+        if(last==cursor||!snapshotAt(out,last))return false;
         cursor=last;return true;
     }
 };
@@ -198,8 +290,10 @@ class Spectrum {
     std::vector<std::complex<double>> buffer,twiddle;
     std::vector<double> window,prefix;
     std::vector<std::size_t> reverse;
-    std::array<double,spectrumPoints> smooth{};
-    std::array<float,spectrumPoints> display{};
+    std::array<double,spectrumPoints> smooth{},meanPower{};
+    std::array<float,spectrumPoints> display{},meanDisplay{};
+    std::uint64_t frames=0;
+    Chroma chroma{};
     std::uint64_t cursor=0;
     bool initial=true;
     double cumulative(double bin)const {
@@ -212,13 +306,26 @@ public:
     void prepare(double sr) {
         rate=sr;std::size_t n=sr>128000.?131072:sr>64000.?65536:32768;
         buffer.resize(n);twiddle.resize(n/2);window.resize(n);reverse.resize(n);prefix.resize(n/2+1);
-        windowPower=0.;cursor=0;initial=true;smooth.fill(0.);display.fill(floorDb);
+        windowPower=0.;cursor=0;initial=true;smooth.fill(0.);display.fill(floorDb);clearAverage();
         for(std::size_t i=0;i<n;++i){window[i]=.5-.5*std::cos(2.*pi*i/n);windowPower+=window[i]*window[i];
             std::size_t r=0,v=i;for(auto k=n;k>1;k>>=1){r=(r<<1)|(v&1);v>>=1;}reverse[i]=r;}
         for(std::size_t i=0;i<n/2;++i)twiddle[i]=std::polar(1.,-2.*pi*i/n);
     }
+    void clearAverage()noexcept{meanPower.fill(0.);meanDisplay.fill(floorDb);frames=0;chroma.fill(0.);}
+    std::size_t windowSize()const noexcept{return buffer.size();}
+    std::uint64_t averageFrames()const noexcept{return frames;}
+    const auto& average()const noexcept{return meanDisplay;}
+    const auto& pitchClasses()const noexcept{return chroma;}
     bool update(const SpectrumTap& tap) {
         if(buffer.empty()||!tap.snapshot(buffer,cursor))return false;
+        return calculate(false);
+    }
+    bool updateAt(const SpectrumTap& tap,std::uint64_t end,bool accumulate=true){
+        if(buffer.empty()||!tap.snapshotAt(buffer,end))return false;
+        cursor=end;return calculate(accumulate);
+    }
+private:
+    bool calculate(bool accumulate) {
         const auto n=buffer.size();for(std::size_t i=0;i<n;++i)buffer[i]*=window[i];
         for(std::size_t i=0;i<n;++i)if(reverse[i]>i)std::swap(buffer[i],buffer[reverse[i]]);
         for(std::size_t len=2;len<=n;len*=2)
@@ -234,6 +341,7 @@ public:
             prefix[k]=prefix[k-1]+(std::norm(buffer[k])+std::norm(buffer[n-k]))/(n*windowPower);
         prefix[n/2]=prefix[n/2-1];
         const double binHz=rate/n;
+        if(accumulate)++frames;
         for(std::size_t i=0;i<display.size();++i) {
             const double hz=freqAt(static_cast<double>(i)/(spectrumPoints-1));
             if(hz>=rate*.49){display[i]=floorDb;continue;}
@@ -243,10 +351,42 @@ public:
             const double e=std::max(0.,cumulative(hi/binHz-.5)-cumulative(lo/binHz-.5))/std::log2(hi/lo);
             smooth[i]=initial?e:smooth[i]+.16*(e-smooth[i]);
             display[i]=db(smooth[i]);
+            // Average linear octave power, never averaged logarithms or the
+            // already-smoothed display. Constant hop size weights elapsed time.
+            if(accumulate){meanPower[i]+=(e-meanPower[i])/static_cast<double>(frames);meanDisplay[i]=db(meanPower[i]);}
         }
+        if(accumulate)extractChroma(binHz);
         initial=false;
         return true;
     }
+    void extractChroma(double binHz){
+        chroma.fill(0.);
+        const auto n=buffer.size();
+        const auto power=[&](std::size_t k){return std::norm(buffer[k])+std::norm(buffer[n-k]);};
+        const auto first=std::max<std::size_t>(4,static_cast<std::size_t>(std::ceil(55./binHz)));
+        const auto last=std::min(n/2-4,static_cast<std::size_t>(2200./binHz));
+        if(last<=first||prefix.back()<1.e-12)return;
+        double maxPower=0.;
+        for(std::size_t k=first;k<=last;++k)maxPower=std::max(maxPower,power(k));
+        if(maxPower<1.e-12)return;
+        for(std::size_t k=first;k<last;++k){
+            const double p=power(k),lo=power(k-1),hi=power(k+1);
+            // Reject very quiet or diffuse peaks; interpolate log power for
+            // sub-bin pitch accuracy and down-weight upper harmonics.
+            if(p<maxPower*.00025||p<lo||p<=hi||p<power(k-3)+power(k+3))continue;
+            const double a=std::log(std::max(lo,1.e-30)),b=std::log(p),c=std::log(std::max(hi,1.e-30));
+            const double denom=a-2.*b+c;
+            const double offset=std::abs(denom)>1.e-12?std::clamp(.5*(a-c)/denom,-.5,.5):0.;
+            const double f=(static_cast<double>(k)+offset)*binHz;
+            const double midi=69.+12.*std::log2(f/440.);
+            const int note=static_cast<int>(std::lround(midi));
+            const double detune=std::abs(midi-note);
+            if(detune>.42)continue;
+            const double weight=std::sqrt(p/maxPower)*std::pow(110./f,.28)*(1.-1.5*detune);
+            chroma[static_cast<std::size_t>((note%12+12)%12)]+=weight;
+        }
+    }
+public:
     const auto& values()const{return display;}
 };
 } // namespace yodo

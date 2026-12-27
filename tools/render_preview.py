@@ -2,7 +2,7 @@
 Input JSON is emitted by PreviewData.cpp using the actual DSP. This is a
 design preview, not a window capture; geometry/colors follow Plugin.cpp.
 """
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageChops
 import json, math, sys
 from pathlib import Path
 from functools import lru_cache
@@ -12,7 +12,7 @@ scale=2
 W,H=980,590
 im=Image.new("RGB",(W*scale,H*scale),"#171b1b")
 d=ImageDraw.Draw(im)
-bg="#171b1b";panel="#222a29";dark="#121917";pale="#eee5cf";accent="#dba968";muted="#a4ada5";teal="#79bfb0"
+bg="#171b1b";panel="#222a29";dark="#121917";pale="#eee5cf";accent="#dba968";muted="#a4ada5";teal="#79bfb0";mist="#9caeaa"
 PX,PY,PW,PH=65,175,883,334
 @lru_cache(None)
 def font(size,bold=False):
@@ -45,17 +45,24 @@ for x,name,v in [(568,"INTEGRATED",data["integrated"]),(758,"MOMENTARY",data["mo
     text("LUFS",x+112,48,65,28,12,muted,False,"right")
 line((31,91),(949,91),"#405048")
 text("KEY",35,108,44,30,12,muted,True)
-rect(86,108,112,30,bg,"#69766c",4)
-text("E",97,108,65,30,14,pale)
-d.polygon([coords((179,120)),coords((189,120)),coords((184,126))],fill=accent)
-rect(224,108,154,30,teal,r=5);text("AUTO MATCH",224,108,154,30,12,bg,True,"center")
-rect(389,108,96,30,"#31403a",r=5);text("RESET LUFS",389,108,96,30,11.5,pale,True,"center")
-text("PINK REFERENCE • AUTO",510,101,438,18,11,muted,True,"right")
+key=data.get("tonic",-1)
+auto_label="Auto: "+["C","C#","D","Eb","E","F","F#","G","Ab","A","Bb","B"][key]+(" minor" if data.get("minor",False) else " major") if key>=0 else "Auto: listening…"
+rect(86,108,162,30,bg,"#69766c",4)
+text(auto_label,97,108,130,30,13,pale)
+d.polygon([coords((229,120)),coords((239,120)),coords((234,126))],fill=accent)
+rect(265,108,140,30,teal,r=5);text("AUTO MATCH",265,108,140,30,12,bg,True,"center")
+rect(416,108,96,30,"#31403a",r=5);text("RESET LUFS",416,108,96,30,11.5,pale,True,"center")
+rect(532,111,16,2,teal,r=1)
+text("LIVE",554,103,135,17,11,teal,True)
+rect(532,131,16,5,mist,r=2)
+seconds=int(data.get("seconds",0))
+text(f"AVG {seconds//60}:{seconds%60:02d}",554,123,135,17,11,mist,True)
+text("PINK REFERENCE • AUTO",706,101,242,18,11,muted,True,"right")
 ref=data["reference"]
-text(f"{ref:.1f} dB/oct",510,119,438,27,22,accent,True,"right")
+text(f"{ref:.1f} dB/oct",706,119,242,27,22,accent,True,"right")
 rect(31,155,918,382,dark,r=8)
 
-key=4;active=52;hovered=76
+key=max(0,key);active=-1;hovered=48+key
 start=12+key+12*math.floor(math.log2(20/hz(12+key)))
 m=start;i=0
 while hz(m)<20000:
@@ -73,17 +80,26 @@ while hz(m)<20000:
 for v in range(0,-71,-10):
     y=yfor(v);line((PX,y),(PX+PW,y),"#34433d")
     text(str(v),32,y-9,29,18,10.5,muted,False,"right")
-points=[(PX+PW*i/(len(data["spectrum"])-1),yfor(v)) for i,v in enumerate(data["spectrum"])]
-mask=Image.new("L",im.size);md=ImageDraw.Draw(mask)
-md.polygon([coords(p) for p in points+[(PX+PW,PY+PH),(PX,PY+PH)]],fill=255)
-gradient=Image.new("RGBA",im.size,(0,0,0,0));gd=ImageDraw.Draw(gradient)
-for y in range(PY*scale,(PY+PH)*scale+1):
-    alpha=int(58-(y-PY*scale)/(PH*scale)*52)
-    gd.line((PX*scale,y,(PX+PW)*scale,y),fill=(121,191,176,alpha))
-from PIL import ImageChops
-gradient.putalpha(ImageChops.multiply(gradient.getchannel("A"),mask))
-im=Image.alpha_composite(im.convert("RGBA"),gradient).convert("RGB");d=ImageDraw.Draw(im)
-d.line([coords(p) for p in points],fill=teal,width=4,joint="curve")
+def layer(values,rgb,topalpha,bottomalpha,stroke,blur=False):
+    global im,d
+    points=[(PX+PW*i/(len(values)-1),yfor(v)) for i,v in enumerate(values)]
+    mask=Image.new("L",im.size);md=ImageDraw.Draw(mask)
+    md.polygon([coords(p) for p in points+[(PX+PW,PY+PH),(PX,PY+PH)]],fill=255)
+    gradient=Image.new("RGBA",im.size,(0,0,0,0));gd=ImageDraw.Draw(gradient)
+    for y in range(PY*scale,(PY+PH)*scale+1):
+        alpha=int(topalpha-(y-PY*scale)/(PH*scale)*(topalpha-bottomalpha))
+        gd.line((PX*scale,y,(PX+PW)*scale,y),fill=(*rgb,alpha))
+    gradient.putalpha(ImageChops.multiply(gradient.getchannel("A"),mask))
+    im=Image.alpha_composite(im.convert("RGBA"),gradient).convert("RGB")
+    if blur:
+        for w,a in [(9,18),(5,28),(1.4,128)]:
+            edge=Image.new("RGBA",im.size,(0,0,0,0));ImageDraw.Draw(edge).line([coords(p) for p in points],fill=(*rgb,a),width=round(w*scale),joint="curve")
+            im=Image.alpha_composite(im.convert("RGBA"),edge).convert("RGB")
+    else:
+        ImageDraw.Draw(im).line([coords(p) for p in points],fill=stroke,width=4,joint="curve")
+    d=ImageDraw.Draw(im)
+if "average" in data:layer(data["average"],(156,174,170),72,9,mist,True)
+layer(data["spectrum"],(121,191,176),24,6,teal,False)
 y=yfor(ref);line((PX,y),(PX+PW,y),accent)
 d.ellipse(coords((PX+PW-11,y-4,PX+PW-3,y+4)),fill=accent)
 rect(PX+8,y-21,116,18,dark,r=4)
@@ -106,8 +122,8 @@ def headphones(m,latched):
     pts.append((cx+7,cy+3))
     d.line([coords(q) for q in pts],fill=col,width=round(1.7*scale),joint="curve")
     rect(cx-8.5,cy,4.5,8,col,r=1.8);rect(cx+4,cy,4.5,8,col,r=1.8)
-headphones(active,True)
 headphones(hovered,False)
-text(f"SOLO  {note(active)}–{note(active+12)}",35,548,410,27,14,accent,True)
-text("Click headphones again to clear  •  Click another to switch",425,548,522,27,12,muted,False,"right")
+text("Hover an octave  •  Click headphones to solo",35,548,540,27,13,pale)
+text("Drag gold line to match level",570,548,377,27,12,muted,False,"right")
+for i in [3,7,11]:line((W-i,H-2),(W-2,H-i),"#67736b",.8)
 im.save(sys.argv[2])

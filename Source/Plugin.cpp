@@ -1,5 +1,5 @@
 #include <JuceHeader.h>
-#include "MeterDSP.h"
+#include "PlaybackAnalysis.h"
 #include <atomic>
 #include <memory>
 
@@ -11,7 +11,7 @@ constexpr int width=980,height=590;
 constexpr int plotX=65,plotY=175,plotW=883,plotH=334;
 constexpr float upperDb=0.f,lowerDb=-70.f;
 constexpr auto bg=0xff171b1b, panel=0xff222a29, dark=0xff121917,
-               pale=0xffeee5cf, accent=0xffdba968, muted=0xffa4ada5, teal=0xff79bfb0;
+               pale=0xffeee5cf, accent=0xffdba968, muted=0xffa4ada5, teal=0xff79bfb0, mist=0xff9caeaa;
 const juce::Rectangle<int> plot{plotX,plotY,plotW,plotH};
 float xFor(double f) {return plotX+plotW*static_cast<float>(yodo::fractionAt(f));}
 float yFor(float db) {return plotY+plotH*(upperDb-juce::jlimit(lowerDb,upperDb,db))/(upperDb-lowerDb);}
@@ -25,6 +25,7 @@ AudioProcessorValueTreeState::ParameterLayout layout() {
     p.add(std::make_unique<juce::AudioParameterBool>(juce::ParameterID{"autoMatch",1},"LUFS Auto Match",true));
     p.add(std::make_unique<juce::AudioParameterFloat>(juce::ParameterID{"reference",1},"Pink Reference",
         juce::NormalisableRange<float>(lowerDb,upperDb,.1f),-30.f,juce::AudioParameterFloatAttributes().withLabel("dB/oct")));
+    p.add(std::make_unique<juce::AudioParameterBool>(juce::ParameterID{"autoKey",2},"Automatic Key Detection",true));
     return p;
 }
 
@@ -32,7 +33,7 @@ class Processor final:public juce::AudioProcessor {
 public:
     Processor():AudioProcessor(BusesProperties().withInput("Input",juce::AudioChannelSet::stereo(),true)
                           .withOutput("Output",juce::AudioChannelSet::stereo(),true)),
-        state(*this,nullptr,"YodoPinkMeter",layout()) {}
+        state(*this,nullptr,"YodoPinkMeter",layout()),analysis(tap,transport,sampleRate) {}
     const String getName() const override{return "YodoPinkMeter";}
     bool acceptsMidi()const override{return false;}
     bool producesMidi()const override{return false;}
@@ -55,14 +56,19 @@ public:
         solo.store(-1);
         correction.store(static_cast<float>(yodo::pinkCorrection(rate)));
         sampleRate.store(rate);
-        generation.fetch_add(1);
+        transport.reset(tap.count());
     }
-    void releaseResources()override{solo.store(-1);}
+    void releaseResources()override{solo.store(-1);transport.reset(tap.count());}
     void processBlock(juce::AudioBuffer<float>& audio,juce::MidiBuffer& midi)override{
         juce::ScopedNoDenormals noDenormals;midi.clear();
         const int n=audio.getNumSamples();if(!n||audio.getNumChannels()==0)return;
         if(resetRequested.exchange(false))loudness.reset();
         auto* l=audio.getWritePointer(0);auto* r=audio.getNumChannels()>1?audio.getWritePointer(1):nullptr;
+        // Use the host's play state. Hosts without a playhead are supported
+        // via active callbacks, with the analyser's inactivity timeout.
+        bool playing=true;
+        if(auto* playHead=getPlayHead())if(auto position=playHead->getPosition())playing=position->getIsPlaying();
+        transport.observe(playing,yodo::analysisNowMs(),tap.count());
         // Meter the unmodified track even while an octave is auditioned.
         tap.push(l,r,n);
         for(int i=0;i<n;++i)loudness.push(l[i],r?r[i]:0.f,r!=nullptr);
@@ -71,20 +77,34 @@ public:
         audition.process(l,r,n,solo.load(std::memory_order_relaxed));
     }
     void getStateInformation(juce::MemoryBlock& block)override{
-        if(auto xml=state.copyState().createXml())copyXmlToBinary(*xml,block);
+        auto tree=state.copyState();
+        tree.setProperty("editorWidth",editorWidth.load(),nullptr);
+        tree.setProperty("editorHeight",editorHeight.load(),nullptr);
+        if(auto xml=tree.createXml())copyXmlToBinary(*xml,block);
     }
     void setStateInformation(const void* data,int bytes)override{
-        if(auto xml=getXmlFromBinary(data,bytes);xml&&xml->hasTagName(state.state.getType()))
-            state.replaceState(juce::ValueTree::fromXml(*xml));
+        if(auto xml=getXmlFromBinary(data,bytes);xml&&xml->hasTagName(state.state.getType())){
+            auto tree=juce::ValueTree::fromXml(*xml);
+            // Preserve a previously chosen manual tonic in old sessions.
+            if(!tree.getChildWithProperty("id","autoKey").isValid()){
+                juce::ValueTree param("PARAM");
+                param.setProperty("id","autoKey",nullptr);param.setProperty("value",0.f,nullptr);
+                tree.appendChild(param,nullptr);
+            }
+            editorWidth.store(juce::jlimit(width,width*2,int(tree.getProperty("editorWidth",width))));
+            editorHeight.store(juce::jlimit(height,height*2,int(tree.getProperty("editorHeight",height))));
+            state.replaceState(tree);
+        }
         solo.store(-1);
     }
     AudioProcessorValueTreeState state;
     yodo::SpectrumTap tap;
     std::atomic<float> integrated{yodo::floorDb},momentary{yodo::floorDb},correction{14.f};
     std::atomic<double> sampleRate{48000.};
-    std::atomic<unsigned> generation{0};
-    std::atomic<int> solo{-1};
+    std::atomic<int> solo{-1},editorWidth{width},editorHeight{height};
     std::atomic<bool> resetRequested{false};
+    yodo::TransportClock transport;
+    yodo::PlaybackAnalysis analysis;
 private:
     yodo::Loudness loudness;
     yodo::Audition audition;
@@ -112,11 +132,18 @@ public:
     explicit Editor(Processor& p):AudioProcessorEditor(p),proc(p){
         setLookAndFeel(&look);
         key.setComponentID("key");
+        key.addItem("Auto: listening…",13);
+        key.addSeparator();
         for(std::size_t i=0;i<yodo::noteNames.size();++i)key.addItem(yodo::noteNames[i],static_cast<int>(i)+1);
-        key.setTooltip("Song tonic. Octave boundaries follow this note; major/minor does not change them.");
+        key.setTooltip("Auto detects the song's likely key from the full mix. Select a tonic to override it.");
         addAndMakeVisible(key);
-        keyAttach=std::make_unique<AudioProcessorValueTreeState::ComboBoxAttachment>(proc.state,"key",key);
-        key.onChange=[this]{clearSolo();hovered=-1;repaint();};
+        updateKeyMenu();
+        key.onChange=[this]{
+            const int id=key.getSelectedId();
+            if(id==13)setParam("autoKey",1.f);
+            else if(id>=1&&id<=12){setParam("key",static_cast<float>(id-1));setParam("autoKey",0.f);}
+            updateKeyMenu();repaint();
+        };
         match.setComponentID("autoMatch");match.setClickingTogglesState(true);
         match.setTooltip("Match the ideal pink reference to measured integrated LUFS.");
         addAndMakeVisible(match);
@@ -126,19 +153,25 @@ public:
         reset.setTooltip("Reset integrated loudness; then play the song or section to measure.");
         reset.onClick=[this]{proc.resetRequested.store(true);proc.integrated.store(yodo::floorDb);proc.momentary.store(yodo::floorDb);repaint();};
         addAndMakeVisible(reset);
-        setSize(width,height);
+        const int initialWidth=proc.editorWidth.load(),initialHeight=proc.editorHeight.load();
+        setResizable(true,true);
+        setResizeLimits(width,height,width*2,height*2);
+        if(auto* constrainer=getConstrainer())constrainer->setFixedAspectRatio(static_cast<double>(width)/height);
+        setSize(initialWidth,initialHeight);
         startTimerHz(18);
     }
     ~Editor()override{
         stopTimer();finishDrag();clearSolo();setLookAndFeel(nullptr);
     }
     void resized()override{
-        key.setBounds(86,108,112,30);
-        match.setBounds(224,108,154,30);
-        reset.setBounds(389,108,96,30);
+        key.setBounds(scaledBounds(86,108,162,30));
+        match.setBounds(scaledBounds(265,108,140,30));
+        reset.setBounds(scaledBounds(416,108,96,30));
+        if(getWidth()>=width&&getHeight()>=height){proc.editorWidth.store(getWidth());proc.editorHeight.store(getHeight());}
     }
     void paint(juce::Graphics& g)override{
         g.fillAll(Colour(bg));
+        g.addTransform(juce::AffineTransform::scale(scaleX(),scaleY()));
         g.setColour(Colour(0xff303b35));g.fillRoundedRectangle(14,14,width-28,height-28,12.f);
         g.setColour(Colour(panel));g.fillRoundedRectangle(16,16,width-32,height-32,11.f);
         g.setColour(Colour(teal));g.fillRoundedRectangle(31,28,4,43,2.f);
@@ -150,8 +183,14 @@ public:
         label(g,"KEY",35,108,44,30,12.f,muted,true,juce::Justification::centredLeft);
         bool autoOn=proc.state.getRawParameterValue("autoMatch")->load()>.5f;
         const float ref=reference();
-        label(g,autoOn?"PINK REFERENCE • AUTO":"PINK REFERENCE • MANUAL",510,101,438,18,11.f,muted,true,juce::Justification::centredRight);
-        label(g,String(ref,1)+" dB/oct",510,119,438,27,22.f,accent,true,juce::Justification::centredRight);
+        label(g,autoOn?"PINK REFERENCE • AUTO":"PINK REFERENCE • MANUAL",706,101,242,18,11.f,muted,true,juce::Justification::centredRight);
+        label(g,String(ref,1)+" dB/oct",706,119,242,27,22.f,accent,true,juce::Justification::centredRight);
+        g.setColour(Colour(teal));g.fillRoundedRectangle(532.f,111.f,16.f,2.f,1.f);
+        label(g,"LIVE",554,103,135,17,11.f,teal,true,juce::Justification::centredLeft);
+        g.setColour(Colour(mist).withAlpha(.65f));g.fillRoundedRectangle(532.f,131.f,16.f,5.f,2.f);
+        const int seconds=static_cast<int>(analysisView.seconds);
+        const String averageLabel=analysisView.haveAverage?String("AVG ")+String(seconds/60)+":"+String(seconds%60).paddedLeft('0',2):String("AVG —");
+        label(g,averageLabel,554,123,135,17,11.f,analysisView.haveAverage?mist:muted,true,juce::Justification::centredLeft);
         drawPlot(g,ref);
         g.setColour(Colour(0xff405048));g.drawHorizontalLine(540,31.f,949.f);
         const auto active=proc.solo.load();
@@ -166,37 +205,38 @@ public:
             label(g,"Drag gold line to match level",570,548,377,27,12.f,muted,false,juce::Justification::centredRight);
         }
     }
-    void mouseEnter(const juce::MouseEvent& e)override{updateHover(e.position);repaint();}
+    void mouseEnter(const juce::MouseEvent& e)override{updateHover(designPoint(e.position));repaint();}
     void mouseMove(const juce::MouseEvent& e)override{
-        updateHover(e.position);repaint();
+        updateHover(designPoint(e.position));repaint();
     }
     void mouseDown(const juce::MouseEvent& e)override{
-        if(!plot.contains(e.getPosition())||!e.mods.isLeftButtonDown())return;
+        const auto point=designPoint(e.position);
+        if(!plot.toFloat().contains(point)||!e.mods.isLeftButtonDown())return;
         syncSoloReset();
-        updateHover(e.position);
-        if(const int hit=headphoneAt(e.position);hit>=0){
+        updateHover(point);
+        if(const int hit=headphoneAt(point);hit>=0){
             selection.click(hit);holdGesture=false;publishSolo();
-        }else if(std::abs(e.position.y-yFor(reference()))<=9.f){
+        }else if(std::abs(point.y-yFor(reference()))<=9.f){
             auto* p=proc.state.getParameter("reference");
             p->beginChangeGesture();dragging=true;
             // Keep the automatically matched level when switching to manual.
             setManual(reference());
             auto* a=proc.state.getParameter("autoMatch");
             a->beginChangeGesture();a->setValueNotifyingHost(0.f);a->endChangeGesture();
-            setManual(dbFor(e.position.y));
+            setManual(dbFor(designPoint(e.position).y));
         }else{
-            holdGesture=true;selection.hold(bandAt(e.position));publishSolo();
+            holdGesture=true;selection.hold(bandAt(point));publishSolo();
         }
         repaint();
     }
     void mouseDrag(const juce::MouseEvent& e)override{
-        if(dragging){setManual(dbFor(e.position.y));repaint();}
+        if(dragging){setManual(dbFor(designPoint(e.position).y));repaint();}
         else if(holdGesture){
-            hovered=bandAt(e.position);selection.hold(hovered);publishSolo();repaint();
+            hovered=bandAt(designPoint(e.position));selection.hold(hovered);publishSolo();repaint();
         }
     }
     void mouseUp(const juce::MouseEvent& e)override{
-        finishDrag();syncSoloReset();releaseHold();updateHover(e.position);repaint();
+        finishDrag();syncSoloReset();releaseHold();updateHover(designPoint(e.position));repaint();
     }
     void mouseExit(const juce::MouseEvent&)override{
         hovered=-1;
@@ -205,6 +245,31 @@ public:
     }
     void visibilityChanged()override{if(!isVisible()){finishDrag();clearSolo();hovered=-1;}}
 private:
+    float scaleX()const noexcept{return std::max(.01f,static_cast<float>(getWidth())/width);}
+    float scaleY()const noexcept{return std::max(.01f,static_cast<float>(getHeight())/height);}
+    juce::Point<float> designPoint(juce::Point<float> p)const{return {p.x/scaleX(),p.y/scaleY()};}
+    juce::Rectangle<int> scaledBounds(int x,int y,int w,int h)const{
+        return {juce::roundToInt(x*scaleX()),juce::roundToInt(y*scaleY()),
+                juce::roundToInt(w*scaleX()),juce::roundToInt(h*scaleY())};
+    }
+    void setParam(const char* id,float value){
+        auto* p=proc.state.getParameter(id);
+        p->beginChangeGesture();p->setValueNotifyingHost(p->convertTo0to1(value));p->endChangeGesture();
+    }
+    void updateKeyMenu(){
+        const bool automatic=proc.state.getRawParameterValue("autoKey")->load()>.5f;
+        const int manual=static_cast<int>(proc.state.getRawParameterValue("key")->load());
+        const auto detected=analysisView.key;
+        if(detected.tonic>=0)lastDetected=detected.tonic;
+        String autoLabel="Auto: listening…";
+        if(detected.tonic>=0)autoLabel=String("Auto: ")+yodo::noteNames[static_cast<std::size_t>(detected.tonic)]+(detected.minor?" minor":" major");
+        else if(!analysisView.playing)autoLabel="Auto: play audio";
+        if(autoLabel!=lastAutoLabel){key.changeItemText(13,autoLabel);lastAutoLabel=autoLabel;}
+        const int id=automatic?13:manual+1;
+        if(key.getSelectedId()!=id)key.setSelectedId(id,juce::dontSendNotification);
+        const int next=automatic?lastDetected:manual;
+        if(next!=effectiveKey){effectiveKey=next;clearSolo();hovered=-1;}
+    }
     float reference()const{
         const float manual=proc.state.getRawParameterValue("reference")->load();
         const float lu=proc.integrated.load();
@@ -224,7 +289,7 @@ private:
         if(!plot.toFloat().contains(point))return -1;
         const double hz=yodo::freqAt((point.x-plotX)/plotW);
         if(hz>=proc.sampleRate.load()*.49)return -1;
-        return yodo::octaveFor(hz,static_cast<int>(proc.state.getRawParameterValue("key")->load()));
+        return yodo::octaveFor(hz,effectiveKey);
     }
     juce::Rectangle<float> headphoneBounds(int midi)const{
         const float a=xFor(std::max(yodo::minHz,yodo::noteHz(midi)));
@@ -278,8 +343,7 @@ private:
     }
     void drawPlot(juce::Graphics& g,float ref){
         g.setColour(Colour(dark));g.fillRoundedRectangle(31.f,155.f,918.f,382.f,8.f);
-        const int k=static_cast<int>(proc.state.getRawParameterValue("key")->load());
-        const int start=yodo::octaveFor(yodo::minHz,k),active=proc.solo.load();
+        const int start=yodo::octaveFor(yodo::minHz,effectiveKey),active=proc.solo.load();
         const double nyquist=proc.sampleRate.load()*.49;
         for(int note=start,index=0;yodo::noteHz(note)<yodo::maxHz;note+=12,++index){
             const auto lo=std::max(yodo::minHz,yodo::noteHz(note)),hi=std::min(yodo::maxHz,yodo::noteHz(note+12));
@@ -305,8 +369,28 @@ private:
         if(nyquist<yodo::maxHz&&nyquist>yodo::minHz){
             g.setColour(Colour(bg).withAlpha(.8f));g.fillRect(xFor(nyquist),static_cast<float>(plotY),xFor(yodo::maxHz)-xFor(nyquist),static_cast<float>(plotH));
         }
-        if(haveSpectrum){
-            const auto& v=spectrum.values();juce::Path curve,area;
+        // Long-term average: muted, soft-edged shape behind the sharper
+        // live trace. Both share the exact same calibrated dB/octave scale.
+        if(analysisView.haveAverage){
+            juce::Path edge,cloud;
+            for(std::size_t i=0;i<analysisView.average.size();++i){
+                const float f=static_cast<float>(i)/(yodo::spectrumPoints-1);
+                const float x=plotX+plotW*f,y=yFor(analysisView.average[i]);
+                if(i==0){edge.startNewSubPath(x,y);cloud.startNewSubPath(x,y);}
+                else{edge.lineTo(x,y);cloud.lineTo(x,y);}
+            }
+            cloud.lineTo(static_cast<float>(plotX+plotW),static_cast<float>(plotY+plotH));
+            cloud.lineTo(static_cast<float>(plotX),static_cast<float>(plotY+plotH));cloud.closeSubPath();
+            g.setGradientFill(juce::ColourGradient(Colour(mist).withAlpha(.28f),0.f,static_cast<float>(plotY+40),
+                Colour(mist).withAlpha(.035f),0.f,static_cast<float>(plotY+plotH),false));
+            g.fillPath(cloud);
+            for(float w:{9.f,5.f,1.4f}){
+                g.setColour(Colour(mist).withAlpha(w>6.f?.07f:w>2.f?.11f:.5f));
+                g.strokePath(edge,juce::PathStrokeType(w,juce::PathStrokeType::curved,juce::PathStrokeType::rounded));
+            }
+        }
+        if(analysisView.haveLive){
+            const auto& v=analysisView.live;juce::Path curve,area;
             for(int i=0;i<yodo::spectrumPoints;++i){
                 const float f=static_cast<float>(i)/(yodo::spectrumPoints-1);
                 const float x=plotX+plotW*f,y=yFor(v[static_cast<size_t>(i)]);
@@ -315,7 +399,7 @@ private:
             }
             area.lineTo(static_cast<float>(plotX+plotW),static_cast<float>(plotY+plotH));
             area.lineTo(static_cast<float>(plotX),static_cast<float>(plotY+plotH));area.closeSubPath();
-            g.setGradientFill(juce::ColourGradient(Colour(teal).withAlpha(.23f),0.f,static_cast<float>(plotY),Colour(teal).withAlpha(.025f),0.f,static_cast<float>(plotY+plotH),false));
+            g.setGradientFill(juce::ColourGradient(Colour(teal).withAlpha(.095f),0.f,static_cast<float>(plotY),Colour(teal).withAlpha(.025f),0.f,static_cast<float>(plotY+plotH),false));
             g.fillPath(area);g.setColour(Colour(teal));g.strokePath(curve,juce::PathStrokeType(2.f));
         }else label(g,"Play audio to measure the spectrum",plotX,plotY+125,plotW,30,15.f,muted);
         const float y=yFor(ref);
@@ -330,11 +414,17 @@ private:
         if(hovered>=0)drawHeadphone(g,hovered,selection.latched==hovered);
     }
     void timerCallback()override{
-        const auto generation=proc.generation.load();
-        if(generation!=lastGeneration||!prepared){
-            spectrum.prepare(proc.sampleRate.load());lastGeneration=generation;prepared=true;haveSpectrum=false;
+        analysisView=proc.analysis.read();
+        // A stop is authoritative immediately, even before the worker's
+        // next publication. Never show a stale average from an old transport.
+        const auto transport=proc.transport.view();
+        const bool active=transport.active(yodo::analysisNowMs());
+        if(!active||analysisView.epoch!=transport.epoch){
+            analysisView.haveAverage=false;analysisView.seconds=0.;
+            if(active)analysisView.key={};
         }
-        if(spectrum.update(proc.tap))haveSpectrum=true;
+        analysisView.playing=active;
+        updateKeyMenu();
         // Processor resets (session restore/reprepare) must never resurrect
         // an old latch. Losing mouse-up only releases temporary holds.
         syncSoloReset();
@@ -344,12 +434,12 @@ private:
     Processor& proc;Look look;
     juce::ComboBox key;
     juce::TextButton match{"AUTO MATCH"},reset{"RESET LUFS"};
-    std::unique_ptr<AudioProcessorValueTreeState::ComboBoxAttachment> keyAttach;
     std::unique_ptr<AudioProcessorValueTreeState::ButtonAttachment> matchAttach;
-    yodo::Spectrum spectrum;
+    yodo::AnalysisView analysisView{};
     yodo::SoloSelection selection;
-    int hovered=-1;
-    unsigned lastGeneration=0;bool prepared=false,dragging=false,haveSpectrum=false,holdGesture=false;
+    String lastAutoLabel;
+    int hovered=-1,effectiveKey=0,lastDetected=0;
+    bool dragging=false,holdGesture=false;
 };
 juce::AudioProcessorEditor* Processor::createEditor(){return new Editor(*this);}
 } // namespace

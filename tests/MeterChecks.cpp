@@ -1,4 +1,4 @@
-#include "MeterDSP.h"
+#include "PlaybackAnalysis.h"
 #include <iostream>
 #include <stdexcept>
 #include <random>
@@ -20,7 +20,84 @@ struct Pink {
         b[6]=w*.115926;return static_cast<float>(out*.04);
     }
 };
+static void playbackChecks(){
+    TransportClock clock;
+    clock.observe(true,1000,1234);const auto a=clock.view();
+    check(a.active(1001)&&a.start==1234,"Playback start");
+    clock.observe(true,1100,5678);check(clock.view().epoch==a.epoch,"Continuous playback epoch");
+    clock.observe(false,1200,9000);check(!clock.view().active(1200),"Explicit transport stop");
+    clock.observe(true,1300,10000);const auto b=clock.view();
+    check(b.start==10000&&b.epoch!=a.epoch,"New playback start");
+    check(!b.active(1300+transportTimeoutMs+1),"No callback stop watchdog");
+    clock.observe(true,2300,14000);check(clock.view().start==14000,"Resume after callback gap");
+
+    SpectrumTap tap;Spectrum spectrum;spectrum.prepare(48000.);
+    std::vector<float> signal(spectrum.windowSize());
+    for(std::size_t i=0;i<signal.size();++i)signal[i]=static_cast<float>(.1*std::sin(2*pi*1000*i/48000.));
+    tap.push(signal.data(),nullptr,static_cast<int>(signal.size()));
+    check(spectrum.updateAt(tap,tap.count()),"First average frame");
+    const auto first=spectrum.average();
+    const auto peak=static_cast<std::size_t>(std::distance(first.begin(),std::max_element(first.begin(),first.end())));
+    for(auto& x:signal)x*=2;
+    tap.push(signal.data(),nullptr,static_cast<int>(signal.size()));
+    check(spectrum.updateAt(tap,tap.count()),"Second average frame");
+    check(spectrum.averageFrames()==2,"Average frame count");
+    check(std::abs(spectrum.average()[peak]-first[peak]-10.*std::log10(2.5))<.035,"Average must be linear power");
+    spectrum.clearAverage();check(spectrum.averageFrames()==0&&spectrum.average()[peak]==floorDb,"Average reset");
+    check(!spectrum.updateAt(tap,tap.count()+1),"Cannot analyse future samples");
+
+    // Worker is running without an editor. Stop/start control comes from
+    // the same transport clock used by the processor.
+    SpectrumTap song;TransportClock host;std::atomic<double> rate{48000.};
+    PlaybackAnalysis worker(song,host,rate);
+    host.observe(true,analysisNowMs(),song.count());
+    for(int i=0;i<5;++i)song.push(signal.data(),nullptr,static_cast<int>(signal.size()));
+    auto waitFor=[&](auto predicate,bool sustain){
+        for(int i=0;i<150;++i){
+            if(predicate(worker.read()))return true;
+            if(sustain)host.observe(true,analysisNowMs(),song.count());
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }return false;
+    };
+    check(waitFor([](const AnalysisView& v){return v.haveAverage&&v.seconds>3.;},true),"Background average catches up without editor");
+    host.observe(false,analysisNowMs(),song.count());
+    check(waitFor([](const AnalysisView& v){return !v.playing&&!v.haveAverage&&v.seconds==0.;},false),"Background clears on stop");
+    host.observe(true,analysisNowMs(),song.count());
+    song.push(signal.data(),nullptr,static_cast<int>(signal.size()));
+    check(waitFor([](const AnalysisView& v){return v.haveAverage&&v.seconds<1.;},true),"New playback resets previous average");
+    check(waitFor([](const AnalysisView& v){return !v.haveAverage&&!v.playing;},false),"Background clears after callbacks stop");
+}
+static void keyChecks(){
+    KeyDetector detector;Chroma silence{},uniform{};uniform.fill(1.);
+    for(int i=0;i<80;++i){detector.push(silence);detector.push(uniform);}
+    check(detector.current().tonic<0,"No key from silent/uniform signal");
+    // Technical multi-tone pitch-class mixtures with octave harmonics,
+    // transposed to major and minor tonics. Not musical recordings.
+    for(int tonic:{0,4,7,9})for(bool minor:{false,true}){
+        SpectrumTap tap;Spectrum sp;sp.prepare(48000.);detector.reset();
+        const std::array<int,7> offsets=minor?std::array<int,7>{0,2,3,5,7,8,10}:std::array<int,7>{0,2,4,5,7,9,11};
+        const std::array<double,7> amplitudes{1.,.34,.66,.42,.8,.29,.26};
+        std::array<float,256> l{},r{};
+        for(int b=0;b<800;++b){
+            for(std::size_t i=0;i<l.size();++i){
+                const double t=(b*256.+static_cast<double>(i))/48000.;double sample=0.;
+                for(std::size_t j=0;j<7;++j){
+                    const double f=noteHz(48+tonic+offsets[j]);
+                    sample+=amplitudes[j]*(std::sin(2*pi*f*t+.4*j)+.22*std::sin(4*pi*f*t+.2*j)+.13*std::sin(6*pi*f*t));
+                }
+                l[i]=r[i]=static_cast<float>(sample*.025);
+            }
+            tap.push(l.data(),r.data(),static_cast<int>(l.size()));
+            if(b%16==0&&sp.updateAt(tap,tap.count()))detector.push(sp.pitchClasses());
+        }
+        const auto result=detector.current();
+        check(result.tonic==tonic&&result.minor==minor,"Major/minor audio key detection");
+        std::cout<<"Detected "<<noteNames[static_cast<std::size_t>(tonic)]<<(minor?" minor":" major")<<'\n';
+    }
+}
+
 int main()try{
+    playbackChecks();keyChecks();
     SoloSelection solo;
     check(solo.effective()==-1,"Initially full mix");
     solo.click(52);check(solo.effective()==52,"Click latches octave");
